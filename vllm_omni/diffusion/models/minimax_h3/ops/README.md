@@ -20,8 +20,9 @@ migration can be handled separately without weakening the current contract.
 
 ## Current boundary
 
-The VAE installer validates the official model structure before making any
-change. It then binds the selected operator set, reuses Omni's existing
+For the existing bit-exact operator sets, the VAE installer validates the
+official model structure before making any change. It then binds the selected
+operator set, reuses Omni's existing
 `SiluAndMul`, and materializes only the decoder-block Linear weights in the FP16
 dtype already selected by decode autocast. Unsupported model contracts, tensor
 inputs, execution modes, and devices retain the original implementation.
@@ -32,7 +33,46 @@ operator evidence has been collected on SM89, SM90, and SM120, with independent 
 stress validation on SM103. Enabling a target and claiming it as validated are
 kept separate so the evidence remains clear.
 
+Eligible native Ascend A5 decoders use the reference operators by default.
+To opt into fused RMSNorm, RoPE and SwiGLU, set
+`--additional-config '{"video_vae_fused_ops": true}'`. For
+`minimax_h3_disaggregated_decode`, set the same key in the decoder stage's
+`additional_config`. The A5 installer reads this boolean from the stage's
+diffusion configuration. Fusion is independent of MXFP8 selection. Unsupported
+decoder structures and RMSNorm or RoPE inputs retain the reference operations.
+Set `MINIMAX_H3_VAE_DECODER_VIT_ROPE_TORCH_COMPILE=1` at startup to let the
+checkpoint manage RoPE compilation while allowing the other A5 fusions.
+The A5 kernels can differ from the reference in floating-point rounding.
+Before enabling them by default, validate the full decoded output and agree
+with maintainers on the quality criteria.
+
 ## Extending platform support
+
+### Experimental H3 video encoder empty spatial padding
+
+The H3 encoder skips its all-zero spatial `F.pad` for every supported runtime
+when the loaded convolution has the validated temporal-only padding contract
+`(1, 0, 0)`. The skipped operation is an identity copy, so the optimization is
+device-independent. The temporal pad is still required because the
+convolution's complete padding configuration is not zero. Downsampling's outer
+nonzero right/bottom spatial pad and the original Conv3D forward also remain in
+place.
+
+Installation binds only the loaded `EncoderFCN3D`'s concrete
+`SpatialParallelConv3d`, after checking its padding on CPU. Eager,
+contiguous NCDHW FP32 video tensors use the path on CPU, CUDA, and NPU. T=1
+images retain the checkpoint path, avoiding overlap with the separate image
+convolution optimization. Nonzero spatial padding, changed checkpoint
+contracts, spatial parallelism, strided tensors, training, gradients, autocast,
+hooks, and compilation retain the original method. Decoder and quant_conv
+modules are untouched.
+
+CPU tests cover actual padding/convolution results, the removal of the empty
+pad call, the retained outer spatial and temporal pads, and fallbacks. Direct
+padding, VAE output, and end-to-end evidence recorded with the PR was measured
+on the earlier candidate SHA `8c6f7b8aeef01413d772f58b6f9b07e8f3d4e194`.
+
+### Platform qualification
 
 Validation and improvements for other platforms are welcome. A contribution
 should keep the model-facing installation path unchanged and add a complete
