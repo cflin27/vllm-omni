@@ -18,7 +18,7 @@ _VIDEO_ENCODE = ContextVar("h3_npu_video_norm", default=False)
 # Only the 910B family has validated output parity. The torch_npu support table
 # for npu_group_norm_silu does not list Atlas A3 (910_93 / 910C), so every other
 # or unreadable device name keeps the checkpoint forward.
-_FUSED_SOC_PREFIXES = ("ascend910b",)
+_FUSED_SOC_PREFIXES = ("ascend910b", "ascend950")
 
 
 @contextmanager
