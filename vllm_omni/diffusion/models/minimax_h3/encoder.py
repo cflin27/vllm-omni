@@ -31,6 +31,7 @@ complete ``[seq, 5120]`` hidden state.
 from __future__ import annotations
 
 import itertools
+import os
 import re
 from collections.abc import Iterable
 from typing import Any
@@ -477,6 +478,7 @@ class MiniMaxH3Qwen3VLVisionPatchEmbed(nn.Module):
         self.temporal_patch_size = config.temporal_patch_size
         self.in_channels = config.in_channels
         self.embed_dim = config.hidden_size
+        self._fp32_patch_embed = os.getenv("VLLM_OMNI_H3_FP32_PATCH_EMBED") == "1"
         kernel_size = [self.temporal_patch_size, self.patch_size, self.patch_size]
         self.proj = nn.Conv3d(self.in_channels, self.embed_dim, kernel_size=kernel_size, stride=kernel_size, bias=True)
 
@@ -485,8 +487,23 @@ class MiniMaxH3Qwen3VLVisionPatchEmbed(nn.Module):
         hidden_states = hidden_states.view(
             -1, self.in_channels, self.temporal_patch_size, self.patch_size, self.patch_size
         )
-        hidden_states = self.proj(hidden_states.to(dtype=target_dtype)).view(-1, self.embed_dim)
-        return hidden_states
+        hidden_states = hidden_states.to(dtype=target_dtype)
+        if self._fp32_patch_embed and target_dtype == torch.bfloat16:
+            # Keep the convolution and bias addition in FP32 before casting back.
+            proj = self.proj
+            with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+                hidden_states = F.conv3d(
+                    hidden_states.float(),
+                    proj.weight.float(),
+                    proj.bias.float() if proj.bias is not None else None,
+                    proj.stride,
+                    proj.padding,
+                    proj.dilation,
+                    proj.groups,
+                ).to(dtype=target_dtype)
+        else:
+            hidden_states = self.proj(hidden_states)
+        return hidden_states.view(-1, self.embed_dim)
 
 
 class MiniMaxH3Qwen3VLVisionRotaryEmbedding(nn.Module):
