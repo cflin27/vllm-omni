@@ -382,6 +382,27 @@ and
 [SAGE quantization](https://github.com/vllm-project/vllm-omni/blob/main/docs/user_guide/diffusion/attention_backends/trtllm.md#sage-quantization)
 in the TRTLLM attention guide.
 
+### Qwen3-VL encoder precision
+
+Set `VLLM_OMNI_H3_QWEN_PRECISION` before starting the process to select the
+precision of the in-process Qwen3-VL encoder. For example:
+
+```bash
+export VLLM_OMNI_H3_QWEN_PRECISION=mixed_fp16
+```
+
+| Mode | Vision tower | Text backbone |
+| --- | --- | --- |
+| `bf16` (default) | Native BF16 | Native BF16 |
+| `vision_fp32` | FP32 | Native BF16 |
+| `mixed_fp16` | FP32 | FP32 with FP16 attention and MLP linear projections |
+| `fp32` | FP32 | FP32 |
+
+The three higher-precision modes require an unquantized encoder with
+`text_encoder_tp_size=1` and use additional device memory. The encoder returns
+BF16 features to the DiT in all four modes. The DiT uses its own precision
+configuration.
+
 ### Text encoder tensor parallelism
 
 The Qwen3-VL text encoder (~51.5 GB in BF16 for the retained 50 layers) is by

@@ -31,8 +31,11 @@ complete ``[seq, 5120]`` hidden state.
 from __future__ import annotations
 
 import itertools
+import os
 import re
-from collections.abc import Iterable
+import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -50,8 +53,38 @@ from vllm_omni.diffusion.offloader.module_residency import (
 
 MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER = 50
 MINIMAX_H3_QWEN3VL_HIDDEN_DIM = 5120
+_PRECISION_ENV = "VLLM_OMNI_H3_QWEN_PRECISION"
+_PRECISIONS = ("bf16", "vision_fp32", "mixed_fp16", "fp32")
+_precision_lock = threading.Lock()
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _fp32_encoder_math(device: torch.device) -> Iterator[None]:
+    """Keep the strict math settings local to an opt-in encoder call."""
+    # Backend flags are shared by concurrent calls within a worker.
+    with _precision_lock, torch.autocast(device_type=device.type, enabled=False):
+        if device.type == "cuda":
+            precision = torch.get_float32_matmul_precision()
+            conv_tf32 = torch.backends.cudnn.allow_tf32
+            try:
+                torch.set_float32_matmul_precision("highest")
+                torch.backends.cudnn.allow_tf32 = False
+                yield
+            finally:
+                torch.backends.cudnn.allow_tf32 = conv_tf32
+                torch.set_float32_matmul_precision(precision)
+        elif device.type == "npu":
+            matmul, conv = torch.npu.matmul, torch.npu.conv
+            matmul_hf32, conv_hf32 = matmul.allow_hf32, conv.allow_hf32
+            try:
+                matmul.allow_hf32 = conv.allow_hf32 = False
+                yield
+            finally:
+                matmul.allow_hf32, conv.allow_hf32 = matmul_hf32, conv_hf32
+        else:
+            yield
 
 
 def _validate_encoder_quant_config(quant_config: QuantizationConfig | None) -> None:
@@ -880,7 +913,28 @@ class MiniMaxH3Qwen3VLTextMLP(nn.Module):
         return self.down_proj(x)
 
 
+def _fp32_causal_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float
+) -> torch.Tensor:
+    """Tile only the query axis to bound FP32 score storage on long videos."""
+    groups = query.shape[1] // key.shape[1]
+    key = key.repeat_interleave(groups, dim=1).transpose(-1, -2)
+    value = value.repeat_interleave(groups, dim=1)
+    positions = torch.arange(query.size(-2), device=query.device)
+    tile_size = 1024 if query.size(-2) > 4096 else 4096
+    outputs = []
+    for start in range(0, query.size(-2), tile_size):
+        stop = start + tile_size
+        future = positions[None, :] > positions[start:stop, None]
+        scores = (query[:, :, start:stop] @ key) * scale
+        probabilities = scores.masked_fill_(future, -torch.inf).softmax(dim=-1)
+        outputs.append(probabilities @ value)
+    return torch.cat(outputs, dim=-2)
+
+
 class MiniMaxH3Qwen3VLTextDecoderLayer(nn.Module):
+    projection_dtype: torch.dtype | None = None
+
     def __init__(
         self,
         group: Any,
@@ -915,6 +969,8 @@ class MiniMaxH3Qwen3VLTextDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
+        if self.projection_dtype is not None:
+            return self._forward_fp32(hidden_states, position_embeddings, self.projection_dtype)
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(hidden_states, position_embeddings=position_embeddings)
@@ -922,6 +978,38 @@ class MiniMaxH3Qwen3VLTextDecoderLayer(nn.Module):
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
         return hidden_states
+
+    def _forward_fp32(
+        self,
+        x: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        # Use the dense TP1 weights directly. Keep only one promoted projection
+        # live at a time, even when all four GEMMs run in FP32.
+        def project(inputs: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            return F.linear(inputs.to(dtype), weight.to(dtype)).float()
+
+        attn = self.self_attn
+        width = attn.head_dim
+        q_width, kv_width = attn.num_heads * width, attn.num_kv_heads * width
+        heads = (*x.shape[:-1], -1, width)
+        normalized = self.input_layernorm.forward_native(x)
+        qkv = project(normalized, attn.qkv_proj.weight)
+        q, k, v = qkv.split((q_width, kv_width, kv_width), dim=-1)
+        q = attn.q_norm.forward_native(q.reshape(heads)).transpose(1, 2)
+        k = attn.k_norm.forward_native(k.reshape(heads)).transpose(1, 2)
+        v = v.reshape(heads).transpose(1, 2)
+        # Apply RoPE before attention using the FP32 tables, bypassing the
+        # platform-specific BF16 text kernels in these two diagnostic modes.
+        cos, sin = position_embeddings
+        q = q * cos[:, None] + _rotate_half(q) * sin[:, None]
+        k = k * cos[:, None] + _rotate_half(k) * sin[:, None]
+        context = _fp32_causal_attention(q, k, v, attn.scaling)
+        residual = x + project(context.transpose(1, 2).flatten(-2), attn.o_proj.weight)
+        normalized = self.post_attention_layernorm.forward_native(residual)
+        gate, up = project(normalized, self.mlp.gate_up_proj.weight).chunk(2, dim=-1)
+        return residual + project(F.silu(gate) * up, self.mlp.down_proj.weight)
 
 
 class MiniMaxH3Qwen3VLTextModel(nn.Module):
@@ -1112,6 +1200,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         self.encoder_group = encoder_group
         self.quant_config = quant_config
         _validate_encoder_quant_config(quant_config)
+        self.precision = os.environ.get(_PRECISION_ENV, "bf16")
+        if self.precision not in _PRECISIONS:
+            raise ValueError(f"{_PRECISION_ENV} must be one of {_PRECISIONS}, got {self.precision!r}")
+        if self.precision != "bf16" and (quant_config is not None or getattr(encoder_group, "world_size", 1) != 1):
+            raise ValueError(f"{_PRECISION_ENV}={self.precision} requires unquantized Qwen and text_encoder_tp_size=1")
         self.image_token_id = 151655
         self.video_token_id = 151656
         self._tp_size = 1
@@ -1126,7 +1219,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         self._tp_size = int(encoder_group.world_size) if encoder_group is not None else 1
         dtype = torch.bfloat16
         self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
-        self.vision.to(dtype=dtype)
+        self.vision.to(dtype=dtype if self.precision == "bf16" else torch.float32)
         self.text_model = MiniMaxH3Qwen3VLTextModel(
             encoder_group,
             config.text_config,
@@ -1135,6 +1228,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             quant_config=quant_config,
         )
         self.text_model.to(dtype=dtype)
+        if self.precision in ("mixed_fp16", "fp32"):
+            for layer in self.text_model.layers:
+                layer.projection_dtype = torch.float16 if self.precision == "mixed_fp16" else torch.float32
         logger.info(
             "MiniMax H3 Qwen3-VL encoder: %d retained decoder layers, text_encoder_tp_size=%d, vision replicated",
             MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
@@ -1297,6 +1393,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         mm_types[ids == self.video_token_id] = 2
 
         inputs_embeds = self.text_model.embed_tokens(ids)
+        if self.precision in ("mixed_fp16", "fp32"):
+            inputs_embeds = inputs_embeds.float()
+        pixel_dtype = torch.bfloat16 if self.precision == "bf16" else torch.float32
         image_mask = None
         video_mask = None
         deepstack_image_embeds: list[torch.Tensor] | None = None
@@ -1304,7 +1403,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
 
         if pixel_values is not None:
             image_embeds, deepstack_image_embeds = self.vision(
-                pixel_values.to(device, torch.bfloat16),
+                pixel_values.to(device, pixel_dtype),
                 image_grid_thw.to(device, torch.long),
             )
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
@@ -1312,7 +1411,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
         if pixel_values_videos is not None:
             video_embeds, deepstack_video_embeds = self.vision(
-                pixel_values_videos.to(device, torch.bfloat16),
+                pixel_values_videos.to(device, pixel_dtype),
                 video_grid_thw.to(device, torch.long),
             )
             video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
@@ -1420,19 +1519,20 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         if next(self.parameters()).device.type != self.device_target.type:
             raise RuntimeError("call load_to_device() before encode_ids()")
 
-        cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
-        torch.backends.cuda.enable_cudnn_sdp(True)
-        try:
-            hidden = self._encode(
-                input_ids,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-                pixel_values_videos=pixel_values_videos,
-                video_grid_thw=video_grid_thw,
-            )
-            return hidden.cpu()
-        finally:
-            torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
+        with nullcontext() if self.precision == "bf16" else _fp32_encoder_math(self.device_target):
+            cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
+            torch.backends.cuda.enable_cudnn_sdp(True)
+            try:
+                hidden = self._encode(
+                    input_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    pixel_values_videos=pixel_values_videos,
+                    video_grid_thw=video_grid_thw,
+                )
+                return hidden.cpu()
+            finally:
+                torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
 
     def forward(
         self,
