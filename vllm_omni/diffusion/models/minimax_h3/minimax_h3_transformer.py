@@ -10,6 +10,7 @@ layout.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Iterable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -61,6 +62,7 @@ from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
 from .fasth3 import _resolve_native_target
+from .precision import fp32_math
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
 
 if TYPE_CHECKING:
@@ -71,6 +73,8 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 logger = init_logger(__name__)
+
+_CONDITION_PRECISION_ENV = "VLLM_OMNI_H3_DIT_CONDITION_PRECISION"
 
 
 # Packed multi-request forwards require the attention backend to actually
@@ -914,6 +918,18 @@ class MiniMaxH3AdalnProj(nn.Module):
         return tuple(x.chunk(self.expand_ratio, dim=-1))
 
 
+def _condition_linear_fp32(x: torch.Tensor, layer: nn.Module) -> torch.Tensor:
+    # Functional projections must never silently bypass an adapter.
+    if type(layer) not in (ColumnParallelLinear, RowParallelLinear, QKVParallelLinear, MergedColumnParallelLinear):
+        raise ValueError(f"FP32 DiT conditioning requires plain projections, got {type(layer).__name__}")
+    bias = layer.bias.float() if layer.bias is not None else None
+    return nn.functional.linear(x, layer.weight.float(), bias)
+
+
+def _condition_norm_fp32(x: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
+    return nn.functional.rms_norm(x, (x.shape[-1],), norm.weight.float(), norm.variance_epsilon)
+
+
 class MiniMaxH3TokenRefinerBlock(nn.Module):
     """Standard pre-norm transformer block without AdaLN or RoPE."""
 
@@ -943,6 +959,17 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
             quant_config,
             prefix=f"{prefix}.mlp",
         )
+
+    def forward_fp32(self, x: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
+        attn = self.attn
+        qkv = _condition_linear_fp32(_condition_norm_fp32(x, self.norm1), attn.qkv_proj)
+        q, k, v = qkv.view(x.shape[0], 3, attn.num_heads, attn.head_dim).unbind(1)
+        q = _condition_norm_fp32(q, attn.q_norm)
+        k = _condition_norm_fp32(k, attn.k_norm)
+        context = _sdpa_varlen_attention(q, k, v, cu_seqlens, attn.softmax_scale)
+        x = x + _condition_linear_fp32(context.flatten(1), attn.out_proj)
+        gate, up = _condition_linear_fp32(_condition_norm_fp32(x, self.norm2), self.mlp.fc1).chunk(2, dim=-1)
+        return x + _condition_linear_fp32(nn.functional.silu(gate) * up, self.mlp.fc2)
 
     def forward(
         self,
@@ -1204,6 +1231,7 @@ class MiniMaxH3DiTModel(nn.Module):
     _layerwise_offload_blocks_attrs = ["blocks"]
     # Set by enable_vdn for a VDN-H3 checkpoint.
     vdn_config: VDNConfig | None = None
+    fp32_condition: bool = False
 
     @staticmethod
     def _is_transformer_block(name: str, module: nn.Module) -> bool:
@@ -1316,6 +1344,15 @@ class MiniMaxH3DiTModel(nn.Module):
         conflicting_offload = (
             offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT)
         ) or getattr(od_config.parallel_config, "use_hsdp", False)
+        precision = os.environ.get(_CONDITION_PRECISION_ENV, "bf16")
+        if precision not in ("bf16", "fp32"):
+            raise ValueError(f"{_CONDITION_PRECISION_ENV} must be bf16 or fp32, got {precision!r}")
+        self.fp32_condition = precision == "fp32"
+        if self.fp32_condition:
+            if quant_config is not None or get_tensor_model_parallel_world_size() != 1:
+                raise ValueError(f"{_CONDITION_PRECISION_ENV}=fp32 requires unquantized DiT and tensor_parallel_size=1")
+            if conflicting_offload:
+                raise ValueError(f"{_CONDITION_PRECISION_ENV}=fp32 requires resident DiT weights without HSDP")
         # Limit automatic offload to the validated SM120 deployment. Other
         # CUDA architectures keep their resident weights unless opted in.
         # Use the worker's current device, not logical device zero.
@@ -1661,6 +1698,18 @@ class MiniMaxH3DiTModel(nn.Module):
             torch.nonzero(text_mask, as_tuple=False).view(-1),
         )
 
+    @torch.compiler.disable
+    def _refine_fp32(self, rows: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
+        """Keep the BF16 interfaces and cast one projection's weights at a time."""
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        backend = sdpa_kernel(SDPBackend.MATH) if rows.device.type == "npu" else nullcontext()
+        with fp32_math(rows.device), backend:
+            x = _condition_linear_fp32(rows.float(), self.condition_proj)
+            for block in self.token_refiner.blocks:
+                x = block.forward_fp32(x, cu_seqlens)
+            return _condition_norm_fp32(x, self.token_refiner.final_norm).to(_BF16_DTYPE)
+
     def _embed(
         self,
         *,
@@ -1703,13 +1752,16 @@ class MiniMaxH3DiTModel(nn.Module):
         audio_embed, _ = self.audio_patch_proj(audio_rows)
 
         text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
-        text_embed, _ = self.condition_proj(text_rows)
-        text_embed = self.token_refiner(
-            text_embed,
-            cu_seqlens=refiner_cu_seqlens,
-            max_seqlen=refiner_max_seqlen,
-            num_requests=num_requests,
-        )
+        if self.fp32_condition:
+            text_embed = self._refine_fp32(text_rows, refiner_cu_seqlens)
+        else:
+            text_embed, _ = self.condition_proj(text_rows)
+            text_embed = self.token_refiner(
+                text_embed,
+                cu_seqlens=refiner_cu_seqlens,
+                max_seqlen=refiner_max_seqlen,
+                num_requests=num_requests,
+            )
         if text_local_indices is not None:
             text_embed = text_embed.index_select(0, text_local_indices)
 
