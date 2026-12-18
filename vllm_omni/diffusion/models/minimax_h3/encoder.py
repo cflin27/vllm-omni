@@ -33,9 +33,8 @@ from __future__ import annotations
 import itertools
 import os
 import re
-import threading
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager, nullcontext
+from collections.abc import Iterable
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -51,40 +50,14 @@ from vllm_omni.diffusion.offloader.module_residency import (
     PinnedModuleStager,
 )
 
+from .precision import fp32_math
+
 MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER = 50
 MINIMAX_H3_QWEN3VL_HIDDEN_DIM = 5120
 _PRECISION_ENV = "VLLM_OMNI_H3_QWEN_PRECISION"
 _PRECISIONS = ("bf16", "vision_fp32", "mixed_fp16", "fp32")
-_precision_lock = threading.Lock()
 
 logger = init_logger(__name__)
-
-
-@contextmanager
-def _fp32_encoder_math(device: torch.device) -> Iterator[None]:
-    """Keep the strict math settings local to an opt-in encoder call."""
-    # Backend flags are shared by concurrent calls within a worker.
-    with _precision_lock, torch.autocast(device_type=device.type, enabled=False):
-        if device.type == "cuda":
-            precision = torch.get_float32_matmul_precision()
-            conv_tf32 = torch.backends.cudnn.allow_tf32
-            try:
-                torch.set_float32_matmul_precision("highest")
-                torch.backends.cudnn.allow_tf32 = False
-                yield
-            finally:
-                torch.backends.cudnn.allow_tf32 = conv_tf32
-                torch.set_float32_matmul_precision(precision)
-        elif device.type == "npu":
-            matmul, conv = torch.npu.matmul, torch.npu.conv
-            matmul_hf32, conv_hf32 = matmul.allow_hf32, conv.allow_hf32
-            try:
-                matmul.allow_hf32 = conv.allow_hf32 = False
-                yield
-            finally:
-                matmul.allow_hf32, conv.allow_hf32 = matmul_hf32, conv_hf32
-        else:
-            yield
 
 
 def _validate_encoder_quant_config(quant_config: QuantizationConfig | None) -> None:
@@ -1519,7 +1492,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         if next(self.parameters()).device.type != self.device_target.type:
             raise RuntimeError("call load_to_device() before encode_ids()")
 
-        with nullcontext() if self.precision == "bf16" else _fp32_encoder_math(self.device_target):
+        with nullcontext() if self.precision == "bf16" else fp32_math(self.device_target):
             cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
             torch.backends.cuda.enable_cudnn_sdp(True)
             try:

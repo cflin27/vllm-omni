@@ -403,6 +403,24 @@ The three higher-precision modes require an unquantized encoder with
 BF16 features to the DiT in all four modes. The DiT uses its own precision
 configuration.
 
+### DiT conditioning precision
+
+Set `VLLM_OMNI_H3_DIT_CONDITION_PRECISION` before starting the DiT worker.
+The default `bf16` uses the native path. Select `fp32` independently of the
+Qwen encoder mode, for example:
+
+```bash
+export VLLM_OMNI_H3_QWEN_PRECISION=mixed_fp16
+export VLLM_OMNI_H3_DIT_CONDITION_PRECISION=fp32
+```
+
+The FP32 path promotes the BF16 conditioning rows and projection weights for
+`condition_proj`, all Token Refiner blocks and the final RMSNorm. It uses
+per-document PyTorch SDPA and returns BF16 rows to the DiT backbone.
+This experimental path requires unquantized resident DiT weights, TP 1,
+plain projections without LoRA wrappers, and HSDP disabled. Allow additional
+memory for FP32 projections and attention.
+
 ### Text encoder tensor parallelism
 
 The Qwen3-VL text encoder (~51.5 GB in BF16 for the retained 50 layers) is by
